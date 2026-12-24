@@ -19,10 +19,12 @@ use serde::Deserialize;
 use crate::sandbox::Workspace;
 use crate::{CallContext, ToolError, TypedTool};
 
+pub mod discarded;
 pub mod minimize;
 pub mod session;
 
 use crate::steer::SteerSignal;
+use discarded::Discarded;
 use session::ShellSession;
 
 /// Tool name for [`ShellTool`].
@@ -248,24 +250,30 @@ impl TypedTool for ShellTool {
         // environment but never changes them: a dev server left running must
         // not decide where the next foreground command lands.
         let carrier = (!detached).then(StateFile::new);
+        let discarded = Discarded::new(command);
+        let runnable = discarded.as_ref().map_or(command.as_str(), |d| d.command());
         let to_run = match &carrier {
-            Some(state) => ShellSession::wrap(command, state.path()),
-            None => command.clone(),
+            Some(state) => ShellSession::wrap(runnable, state.path()),
+            None => runnable.to_string(),
         };
+        let errors_pending = discarded
+            .as_ref()
+            .map(Discarded::pending)
+            .unwrap_or_default();
 
         if let Some(tasks) = &self.tasks {
             let id = tasks
                 .spawn_labeled(&to_run, command, &cwd, MAX_STREAM_CHARS, &env)
                 .await?;
             if let Some(delay) = check_in {
-                return Ok(scheduled(id, delay, command));
+                return Ok(scheduled(id, delay, command) + &errors_pending);
             }
             if background {
                 return Ok(format!(
                     "started background task {id}: {command}\n\
                      Its final output will be delivered to you automatically when it \
                      finishes — keep working on other things, do not poll. Stop it early \
-                     with kill_task."
+                     with kill_task.{errors_pending}"
                 ));
             }
             // While waited on, the command's output streams to the UI.
@@ -294,6 +302,7 @@ impl TypedTool for ShellTool {
                             "\n[the omitted middle is kept: call retrieve_original with {marker}]"
                         ));
                     }
+                    append_discarded(discarded.as_ref(), &mut out);
                     self.append_session_note(carrier.as_ref(), &mut out);
                     Ok(out)
                 }
@@ -331,7 +340,7 @@ impl TypedTool for ShellTool {
                         Waited::Steered => STEERED_EARLY.to_string(),
                         _ => format!("command exceeded {timeout_ms} ms: {command}"),
                     };
-                    Ok(backgrounded(id, &headline, &tail))
+                    Ok(backgrounded(id, &headline, &tail) + &errors_pending)
                 }
             };
         }
@@ -353,8 +362,15 @@ impl TypedTool for ShellTool {
             ));
         }
         let mut out = finished_output(command, output.code, &output.stdout, &output.stderr, None);
+        append_discarded(discarded.as_ref(), &mut out);
         self.append_session_note(carrier.as_ref(), &mut out);
         Ok(out)
+    }
+}
+
+fn append_discarded(discarded: Option<&Discarded>, output: &mut String) {
+    if let Some(report) = discarded.and_then(Discarded::report) {
+        output.push_str(&report);
     }
 }
 
@@ -884,6 +900,61 @@ mod tests {
             .await
             .unwrap();
         assert!(after.contains("root-marker.txt"), "{after}");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn errors_sent_to_dev_null_still_reach_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (with_tasks, _tasks) = task_shell(dir.path());
+        for tool in [
+            with_tasks,
+            ShellTool::new(Workspace::new(dir.path()).unwrap()),
+        ] {
+            let run =
+                |command: &'static str| tool.invoke(serde_json::json!({ "command": command }));
+            let out = run("ls missing 2>/dev/null | head -5; echo done")
+                .await
+                .unwrap();
+            assert!(out.contains("exit_code: 0"), "{out}");
+            assert!(out.contains("errors it sent to /dev/null"), "{out}");
+            assert!(out.contains("No such file"), "{out}");
+
+            let path = out
+                .split("all kept in ")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(']');
+            let kept = std::fs::read_to_string(path).unwrap();
+            assert!(kept.contains("No such file"), "{kept}");
+            std::fs::remove_file(path).unwrap();
+
+            let quiet = run("ls . 2>/dev/null").await.unwrap();
+            assert!(!quiet.contains("/dev/null"), "{quiet}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_background_command_says_where_its_discarded_errors_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tool, tasks) = task_shell(dir.path());
+        let out = tool
+            .invoke(serde_json::json!({"command": "ls missing 2>/dev/null", "is_background": true}))
+            .await
+            .unwrap();
+        let path = out
+            .split("are kept in ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']');
+        tasks
+            .wait(1, std::time::Duration::from_secs(10))
+            .await
+            .expect("task should finish");
+        let kept = std::fs::read_to_string(path).unwrap();
+        assert!(kept.contains("No such file"), "{kept}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(not(windows))]
